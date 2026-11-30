@@ -1,9 +1,11 @@
 
-name: Windows-build
+name: MusicU Windows Build
 
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     paths:
       - 'MusicU-Desktop-Acrylic-Coral-Peach-Patched.zip'
       - '.github/workflows/Windows-build.yml'
@@ -24,39 +26,116 @@ jobs:
       - name: Extract MusicU project
         shell: pwsh
         run: |
-          Expand-Archive `
-            -Path "MusicU-Desktop-Acrylic-Coral-Peach-Patched.zip" `
-            -DestinationPath "MusicU-Project" `
-            -Force
+          $zip = "MusicU-Desktop-Acrylic-Coral-Peach-Patched.zip"
 
-      - name: Find project
-        id: project
-        shell: pwsh
-        run: |
-          $project = Get-ChildItem "MusicU-Project" -Recurse -Filter *.csproj |
-            Select-Object -First 1
-
-          if (-not $project) {
-            throw "No .csproj file found!"
+          if (!(Test-Path $zip)) {
+            throw "MusicU project ZIP not found."
           }
 
-          "path=$($project.FullName)" >> $env:GITHUB_OUTPUT
+          Expand-Archive -LiteralPath $zip `
+            -DestinationPath "$env:RUNNER_TEMP\MusicU" -Force
 
       - name: Restore dependencies
-        run: dotnet restore "${{ steps.project.outputs.path }}"
-
-      - name: Publish Windows app
+        shell: pwsh
         run: |
-          dotnet publish "${{ steps.project.outputs.path }}" `
+          $project = "$env:RUNNER_TEMP\MusicU\MusicU-Desktop\MusicU.Desktop.csproj"
+          dotnet restore $project
+
+      - name: Publish MusicU
+        shell: pwsh
+        run: |
+          $project = "$env:RUNNER_TEMP\MusicU\MusicU-Desktop\MusicU.Desktop.csproj"
+          $publish = "${{ github.workspace }}\publish"
+
+          dotnet publish $project `
             -c Release `
             -r win-x64 `
             --self-contained true `
-            -o "publish"
+            -p:EnableWindowsTargeting=true `
+            -o $publish
 
-      - name: Upload Windows app
+          if (!(Test-Path "$publish\MusicU.exe")) {
+            throw "MusicU.exe was not generated."
+          }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+
+          if (!(Test-Path $compiler)) {
+            throw "Inno Setup compiler not found."
+          }
+
+          "INNO_COMPILER=$compiler" >> $env:GITHUB_ENV
+
+      - name: Prepare portable release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force `
+            -Path "release-output" | Out-Null
+
+          Compress-Archive `
+            -Path "publish\*" `
+            -DestinationPath "release-output\MusicU-Portable.zip" `
+            -CompressionLevel Optimal
+
+      - name: Create installer configuration
+        shell: pwsh
+        run: |
+          $iss = @'
+          #define MyAppName "MusicU"
+          #define MyAppVersion "1.0.0"
+
+          [Setup]
+          AppId={{A7D48D29-6A42-4D15-9C31-2F4A71B62C10}
+          AppName={#MyAppName}
+          AppVersion={#MyAppVersion}
+          AppPublisher=MusicU
+          DefaultDirName={autopf}\MusicU
+          DefaultGroupName=MusicU
+          UninstallDisplayIcon={app}\MusicU.exe
+          OutputDir=release-output
+          OutputBaseFilename=MusicU-Setup
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          ArchitecturesAllowed=x64
+          ArchitecturesInstallIn64BitMode=x64
+          PrivilegesRequired=admin
+          SetupLogging=yes
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
+
+          [Files]
+          Source: "publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\MusicU"; Filename: "{app}\MusicU.exe"
+          Name: "{autodesktop}\MusicU"; Filename: "{app}\MusicU.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\MusicU.exe"; Description: "Launch MusicU"; Flags: postinstall nowait skipifsilent
+          '@
+
+          Set-Content -Path "MusicU-Setup.iss" -Value $iss -Encoding UTF8
+
+      - name: Compile MusicU installer
+        shell: pwsh
+        run: |
+          & "$env:INNO_COMPILER" "MusicU-Setup.iss"
+
+          if (!(Test-Path "release-output\MusicU-Setup.exe")) {
+            throw "Installer compilation failed."
+          }
+
+      - name: Upload MusicU releases
         uses: actions/upload-artifact@v4
         with:
-          name: MusicU-Windows-Build
-          path: publish/
+          name: MusicU-Windows-Release
+          path: release-output/
           if-no-files-found: error
-          
+          compression-level: 0
